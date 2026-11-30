@@ -329,6 +329,11 @@ impl<M: SpacetimeModule> DbContextImpl<M> {
         // Set `send_chan` to `None`, since `Self::is_active` checks that.
         *self.send_chan.lock().unwrap() = None;
 
+        // Drop the callbacks of calls still in flight: their responses can never arrive on this connection,
+        // and dropping them lets whoever awaits a callback see the call fail instead of waiting forever.
+        inner.reducer_callbacks = Default::default();
+        inner.procedure_callbacks = Default::default();
+
         match lifecycle {
             ConnectionLifecycle::Connecting => {
                 let callback_error = callback_error.unwrap_or_else(|| crate::Error::FailedToConnect {
@@ -442,13 +447,17 @@ impl<M: SpacetimeModule> DbContextImpl<M> {
                     request_id,
                     flags,
                 });
-                self.send_chan
+                let sent = self
+                    .send_chan
                     .lock()
                     .unwrap()
                     .as_mut()
-                    .ok_or(crate::Error::Disconnected)?
-                    .unbounded_send(msg)
-                    .map_err(|_| crate::Error::Disconnected)?;
+                    .ok_or(crate::Error::Disconnected)
+                    .and_then(|chan| chan.unbounded_send(msg).map_err(|_| crate::Error::Disconnected));
+                if let Err(e) = sent {
+                    self.inner.lock().unwrap().reducer_callbacks.pop_call_info(request_id);
+                    return Err(e);
+                }
             }
 
             // Invoke a procedure: stash its callback, then send the `CallProcedure` WS message.
@@ -471,13 +480,17 @@ impl<M: SpacetimeModule> DbContextImpl<M> {
                     request_id,
                     flags: ws::v2::CallProcedureFlags::Default,
                 });
-                self.send_chan
+                let sent = self
+                    .send_chan
                     .lock()
                     .unwrap()
                     .as_mut()
-                    .ok_or(crate::Error::Disconnected)?
-                    .unbounded_send(msg)
-                    .map_err(|_| crate::Error::Disconnected)?;
+                    .ok_or(crate::Error::Disconnected)
+                    .and_then(|chan| chan.unbounded_send(msg).map_err(|_| crate::Error::Disconnected));
+                if let Err(e) = sent {
+                    self.inner.lock().unwrap().procedure_callbacks.remove(request_id);
+                    return Err(e);
+                }
             }
 
             // Disconnect: close the connection.

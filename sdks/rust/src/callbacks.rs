@@ -265,6 +265,10 @@ impl<M: SpacetimeModule> ProcedureCallbacks<M> {
         };
     }
 
+    pub(crate) fn remove(&mut self, request_id: u32) {
+        self.request_id_to_callback.remove(&request_id);
+    }
+
     pub(crate) fn resolve(
         &mut self,
         ctx: &<M as SpacetimeModule>::ProcedureEventContext,
