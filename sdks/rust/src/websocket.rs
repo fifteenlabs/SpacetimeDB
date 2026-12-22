@@ -45,6 +45,10 @@ type TokioTungsteniteError = tokio_tungstenite::tungstenite::Error;
 #[cfg(feature = "browser")]
 type TokioTungsteniteError = tokio_tungstenite_wasm::Error;
 
+/// Bounds DNS, TCP, TLS and the WebSocket upgrade together.
+#[cfg(not(feature = "browser"))]
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+
 #[derive(Error, Debug, Clone)]
 pub enum UriError {
     #[error("Unknown URI scheme {scheme}, expected http, https, ws or wss")]
@@ -391,19 +395,30 @@ impl WsConnection {
         // Grab the URI for error-reporting.
         let uri = req.uri().clone();
 
-        let (sock, _): (WebSocketStream<MaybeTlsStream<TcpStream>>, _) = connect_async_with_config(
+        let connecting = connect_async_with_config(
             req,
             // TODO(kim): In order to be able to replicate module WASM blobs,
             // `cloud-next` cannot have message / frame size limits. That's
             // obviously a bad default for all other clients, though.
             Some(WebSocketConfig::default().max_frame_size(None).max_message_size(None)),
             true,
-        )
-        .await
-        .map_err(|source| WsError::Tungstenite {
-            uri,
-            source: Arc::new(source),
-        })?;
+        );
+        // A peer that vanishes mid-handshake (network switch, VPN down, sleep)
+        // leaves nothing to fail the read, so without a deadline the attempt
+        // never resolves and automatic reconnect never schedules another.
+        let (sock, _): (WebSocketStream<MaybeTlsStream<TcpStream>>, _) =
+            tokio::time::timeout(CONNECT_TIMEOUT, connecting)
+                .await
+                .unwrap_or_else(|_| {
+                    Err(TokioTungsteniteError::Io(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "timed out establishing the WebSocket connection",
+                    )))
+                })
+                .map_err(|source| WsError::Tungstenite {
+                    uri,
+                    source: Arc::new(source),
+                })?;
         Ok(WsConnection {
             db_name: db_name.into(),
             sock,
@@ -711,5 +726,26 @@ impl WsConnection {
         });
 
         (incoming_rx, outgoing_tx)
+    }
+}
+
+#[cfg(all(test, not(feature = "browser")))]
+mod connect_tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn connect_times_out_when_the_server_never_answers() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let uri = format!("ws://{}", listener.local_addr().unwrap()).parse().unwrap();
+
+        let attempt = WsConnection::connect(uri, "db", None, None, WsParams::default());
+        let error = tokio::time::timeout(CONNECT_TIMEOUT * 2, attempt)
+            .await
+            .expect("connect must give up by itself")
+            .err()
+            .expect("a silent server is not a connection");
+
+        assert!(!error.is_terminal() && !error.is_auth(), "must be retried: {error:?}");
+        assert!(error.to_string().contains("timed out"), "{error}");
     }
 }
