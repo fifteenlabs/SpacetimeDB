@@ -12,7 +12,10 @@ use crate::{
 };
 use bytes::Bytes;
 use spacetimedb_client_api_messages::websocket::{self as ws, common::RowListLen as _, v2::BsatnRowList};
-use spacetimedb_lib::{bsatn, de::DeserializeOwned};
+use spacetimedb_lib::{
+    bsatn::{self, DecodeError},
+    de::DeserializeOwned,
+};
 use std::fmt::Debug;
 
 /// Marker trait for any item defined in a module,
@@ -255,41 +258,77 @@ impl<Row> TableUpdate<Row> {
     }
 }
 
+/// Counts the rows of one update which were skipped because they hold an enum variant
+/// that these bindings don't know, as happens when the module is newer than the client.
+///
+/// A row's bytes alone decide whether it is skipped,
+/// so an insert and the delete which later matches it are either both skipped or both applied,
+/// and ref counts in the client cache stay balanced.
+#[derive(Default)]
+struct SkippedRows {
+    count: usize,
+    /// The tag and the name of its sum type, for the first skipped row.
+    first: Option<(u8, Option<String>)>,
+}
+
+impl SkippedRows {
+    /// Log one line for the whole update. This must not include row contents, which may be private.
+    fn log<Row>(self) {
+        if let Some((tag, sum_name)) = self.first {
+            log::error!(
+                "Skipped {} row(s) of type {} with an unknown enum variant; the first has tag {tag} for sum type {}. \
+                 This is often caused by outdated bindings; try re-running `spacetime generate`.",
+                self.count,
+                std::any::type_name::<Row>(),
+                sum_name.as_deref().unwrap_or("<unknown>"),
+            );
+        }
+    }
+}
+
 impl<Row: DeserializeOwned + Debug> TableUpdate<Row> {
-    /// Parse `raw_updates` into a [`TableUpdate`].
+    /// Parse `raw_updates` into a [`TableUpdate`], skipping rows with an unknown enum variant.
     pub fn parse_table_update(raw_updates: ws::v2::TableUpdate) -> crate::Result<TableUpdate<Row>> {
         let mut inserts = Vec::new();
         let mut deletes = Vec::new();
+        let mut skipped = SkippedRows::default();
         for update in raw_updates.rows {
             match update {
                 ws::v2::TableUpdateRows::EventTable(update) => {
-                    Self::parse_from_row_list(&mut inserts, &update.events)?;
+                    Self::parse_from_row_list(&mut inserts, &mut skipped, &update.events)?;
                 }
                 ws::v2::TableUpdateRows::PersistentTable(update) => {
-                    Self::parse_from_row_list(&mut deletes, &update.deletes)?;
-                    Self::parse_from_row_list(&mut inserts, &update.inserts)?;
+                    Self::parse_from_row_list(&mut deletes, &mut skipped, &update.deletes)?;
+                    Self::parse_from_row_list(&mut inserts, &mut skipped, &update.inserts)?;
                 }
             }
         }
+        skipped.log::<Row>();
         Ok(Self { inserts, deletes })
     }
 
-    fn parse_from_row_list(sink: &mut Vec<WithBsatn<Row>>, raw_rows: &ws::common::BsatnRowList) -> crate::Result<()> {
+    fn parse_from_row_list(
+        sink: &mut Vec<WithBsatn<Row>>,
+        skipped: &mut SkippedRows,
+        raw_rows: &ws::common::BsatnRowList,
+    ) -> crate::Result<()> {
         sink.reserve(raw_rows.len());
         for raw_row in raw_rows {
-            sink.push(Self::parse_row(raw_row)?);
+            match bsatn::from_slice::<Row>(&raw_row) {
+                Ok(row) => sink.push(WithBsatn { bsatn: raw_row, row }),
+                Err(DecodeError::InvalidTag { tag, sum_name }) => {
+                    skipped.count += 1;
+                    skipped.first.get_or_insert((tag, sum_name));
+                }
+                // Anything else means the data is corrupt, which is fatal to the connection.
+                Err(source) => {
+                    return Err(InternalError::failed_parse(std::any::type_name::<Row>(), "row data")
+                        .with_cause(source)
+                        .into())
+                }
+            }
         }
         Ok(())
-    }
-
-    fn parse_row(bytes: Bytes) -> crate::Result<WithBsatn<Row>> {
-        let parsed = bsatn::from_slice::<Row>(&bytes).map_err(|source| {
-            InternalError::failed_parse(std::any::type_name::<Row>(), "row data").with_cause(source)
-        })?;
-        Ok(WithBsatn {
-            bsatn: bytes,
-            row: parsed,
-        })
     }
 }
 
@@ -298,7 +337,9 @@ where
     Row: DeserializeOwned + Debug,
 {
     let mut inserts = Vec::new();
-    TableUpdate::parse_from_row_list(&mut inserts, &rows)?;
+    let mut skipped = SkippedRows::default();
+    TableUpdate::parse_from_row_list(&mut inserts, &mut skipped, &rows)?;
+    skipped.log::<Row>();
     Ok(TableUpdate {
         inserts,
         deletes: Vec::new(),
@@ -310,7 +351,9 @@ where
     Row: DeserializeOwned + Debug,
 {
     let mut deletes = Vec::new();
-    TableUpdate::parse_from_row_list(&mut deletes, &rows)?;
+    let mut skipped = SkippedRows::default();
+    TableUpdate::parse_from_row_list(&mut deletes, &mut skipped, &rows)?;
+    skipped.log::<Row>();
     Ok(TableUpdate {
         inserts: Vec::new(),
         deletes,

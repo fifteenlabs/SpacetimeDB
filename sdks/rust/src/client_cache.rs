@@ -669,3 +669,198 @@ where
         self.rows.get(col)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    //! Rows with an enum variant unknown to the client are skipped, and leave the cache consistent.
+
+    use super::*;
+    use crate::spacetime_module::{parse_row_list_as_deletes, parse_row_list_as_inserts};
+    use spacetimedb_client_api_messages::websocket::{
+        common::{BsatnRowList, RowSizeHint},
+        v2,
+    };
+    use spacetimedb_lib::{bsatn::to_vec, de::Deserialize, ser::Serialize};
+
+    #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+    #[sats(crate = spacetimedb_lib)]
+    enum Kind {
+        A,
+        B,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    #[sats(crate = spacetimedb_lib)]
+    struct Row {
+        id: u32,
+        kind: Kind,
+        name: String,
+    }
+
+    fn row(id: u32, kind: Kind) -> Row {
+        let name = "name".into();
+        Row { id, kind, name }
+    }
+
+    fn bytes(id: u32, kind: Kind) -> Vec<u8> {
+        to_vec(&row(id, kind)).unwrap()
+    }
+
+    /// A row whose `kind` was added to the module after this client's bindings were generated.
+    fn unknown(id: u32) -> Vec<u8> {
+        let mut bytes = bytes(id, Kind::A);
+        bytes[4] = 2;
+        bytes
+    }
+
+    fn truncated(id: u32) -> Vec<u8> {
+        let mut bytes = bytes(id, Kind::A);
+        bytes.pop();
+        bytes
+    }
+
+    fn invalid_utf8(id: u32) -> Vec<u8> {
+        let mut bytes = bytes(id, Kind::A);
+        *bytes.last_mut().unwrap() = 0xff;
+        bytes
+    }
+
+    fn list(rows: &[Vec<u8>]) -> BsatnRowList {
+        let offsets = rows.iter().scan(0, |end, row| {
+            let start = *end;
+            *end += row.len() as u64;
+            Some(start)
+        });
+        BsatnRowList::new(RowSizeHint::RowOffsets(offsets.collect()), rows.concat().into())
+    }
+
+    fn table_update(rows: v2::TableUpdateRows) -> crate::Result<TableUpdate<Row>> {
+        TableUpdate::parse_table_update(v2::TableUpdate {
+            table_name: "row".into(),
+            rows: [rows].into(),
+        })
+    }
+
+    fn transaction(deletes: &[Vec<u8>], inserts: &[Vec<u8>]) -> TableUpdate<Row> {
+        table_update(v2::TableUpdateRows::PersistentTable(v2::PersistentTableRows {
+            inserts: list(inserts),
+            deletes: list(deletes),
+        }))
+        .unwrap()
+    }
+
+    fn cache() -> TableCache<Row> {
+        let mut cache = TableCache::new(None);
+        cache.add_unique_constraint("id", |row: &Row| &row.id);
+        cache
+    }
+
+    /// The `(deletes, inserts, updates)` for which row callbacks would run.
+    type Events = (Vec<Row>, Vec<Row>, Vec<(Row, Row)>);
+
+    fn apply(cache: &mut TableCache<Row>, update: &TableUpdate<Row>) -> Events {
+        let diff = cache.apply_diff(update).with_updates_by_pk(|row| &row.id);
+        (
+            diff.deletes().cloned().collect(),
+            diff.inserts().cloned().collect(),
+            diff.updates().map(|(old, new)| (old.clone(), new.clone())).collect(),
+        )
+    }
+
+    fn ref_count(cache: &TableCache<Row>, bytes: &[u8]) -> Option<u32> {
+        cache.entries.get(bytes).map(|entry| entry.ref_count)
+    }
+
+    #[test]
+    fn unknown_variant_in_subscription_rows() {
+        let mut cache = cache();
+        let rows = [bytes(1, Kind::A), unknown(2), bytes(3, Kind::B), unknown(4)];
+
+        let initial = parse_row_list_as_inserts(list(&rows)).unwrap();
+        let (_, inserts, _) = apply(&mut cache, &initial);
+        assert_eq!(inserts.len(), 2);
+        assert_eq!(cache.entries.len(), 2);
+        assert_eq!(cache.find_by_unique_index("id", &2u32), None);
+        assert_eq!(cache.find_by_unique_index("id", &3u32), Some(&row(3, Kind::B)));
+
+        let dropped = parse_row_list_as_deletes(list(&rows)).unwrap();
+        let (deletes, _, _) = apply(&mut cache, &dropped);
+        assert_eq!(deletes.len(), 2);
+        assert!(cache.entries.is_empty());
+    }
+
+    #[test]
+    fn unknown_variant_in_transaction_insert_then_delete() {
+        let mut cache = cache();
+        let events = apply(&mut cache, &transaction(&[], &[unknown(1), bytes(2, Kind::A)]));
+        assert_eq!(events, (vec![], vec![row(2, Kind::A)], vec![]));
+
+        let events = apply(&mut cache, &transaction(&[unknown(1)], &[]));
+        assert_eq!(events, (vec![], vec![], vec![]));
+        assert_eq!(cache.entries.len(), 1);
+    }
+
+    #[test]
+    fn unknown_variant_in_new_version_of_updated_row() {
+        let mut cache = cache();
+        apply(&mut cache, &transaction(&[], &[bytes(1, Kind::A)]));
+
+        let events = apply(&mut cache, &transaction(&[bytes(1, Kind::A)], &[unknown(1)]));
+        assert_eq!(events, (vec![row(1, Kind::A)], vec![], vec![]));
+        assert!(cache.entries.is_empty());
+        assert_eq!(cache.find_by_unique_index("id", &1u32), None);
+    }
+
+    #[test]
+    fn unknown_variant_in_old_version_of_updated_row() {
+        let mut cache = cache();
+        apply(&mut cache, &transaction(&[], &[unknown(1)]));
+
+        let events = apply(&mut cache, &transaction(&[unknown(1)], &[bytes(1, Kind::B)]));
+        assert_eq!(events, (vec![], vec![row(1, Kind::B)], vec![]));
+        assert_eq!(cache.find_by_unique_index("id", &1u32), Some(&row(1, Kind::B)));
+    }
+
+    #[test]
+    fn unknown_variant_keeps_ref_counts_of_overlapping_queries() {
+        let mut cache = cache();
+        let known = bytes(1, Kind::A);
+        let both = [known.clone(), unknown(2)];
+        apply(&mut cache, &parse_row_list_as_inserts(list(&both)).unwrap());
+        apply(&mut cache, &parse_row_list_as_inserts(list(&both)).unwrap());
+        assert_eq!(ref_count(&cache, &known), Some(2));
+        assert_eq!(ref_count(&cache, &unknown(2)), None);
+
+        let events = apply(&mut cache, &transaction(&both, &[]));
+        assert_eq!(events, (vec![], vec![], vec![]));
+        assert_eq!(ref_count(&cache, &known), Some(1));
+
+        let events = apply(&mut cache, &transaction(&both, &[]));
+        assert_eq!(events, (vec![row(1, Kind::A)], vec![], vec![]));
+        assert!(cache.entries.is_empty());
+    }
+
+    #[test]
+    fn unknown_variant_in_event_table() {
+        let events = list(&[unknown(1), bytes(2, Kind::A)]);
+        let update = table_update(v2::TableUpdateRows::EventTable(v2::EventTableRows { events })).unwrap();
+        let diff = update.into_event_diff();
+        assert_eq!(diff.inserts().collect::<Vec<_>>(), [&row(2, Kind::A)]);
+    }
+
+    #[test]
+    fn corrupt_rows_are_errors() {
+        for corrupt in [truncated(2), invalid_utf8(2)] {
+            // A skipped row must not hide the corrupt one after it.
+            let rows = || list(&[unknown(1), corrupt.clone()]);
+            assert!(parse_row_list_as_inserts::<Row>(rows()).is_err());
+            assert!(parse_row_list_as_deletes::<Row>(rows()).is_err());
+            for (inserts, deletes) in [(rows(), list(&[])), (list(&[]), rows())] {
+                let update = v2::PersistentTableRows { inserts, deletes };
+                assert!(table_update(v2::TableUpdateRows::PersistentTable(update)).is_err());
+            }
+            let events = v2::EventTableRows { events: rows() };
+            assert!(table_update(v2::TableUpdateRows::EventTable(events)).is_err());
+        }
+    }
+}
